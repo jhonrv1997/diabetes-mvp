@@ -216,7 +216,10 @@ class DiabetesRiskModel:
         X_clinical : np.ndarray
             Clinical data of shape (n_samples, n_features).
         y : np.ndarray
-            Binary labels of shape (n_samples,).
+            Binary or soft labels of shape (n_samples,). Soft labels in
+            [0, 1] (e.g. a continuous clinical risk score) are supported:
+            StratifiedKFold bins them just for the split, and the model is
+            trained on the continuous values.
         epochs : int
             Maximum number of training epochs.
         batch_size : int
@@ -312,13 +315,19 @@ class DiabetesRiskModel:
         """Perform stratified k-fold cross-validation, keeping the best fold model."""
         from sklearn.model_selection import StratifiedKFold
 
+        # Soft labels (continuous risk scores) cannot be stratified directly:
+        # bin them just for the split, train on the continuous values.
+        y_for_split = y
+        if not np.array_equal(y, y.astype(bool).astype(y.dtype)):
+            y_for_split = (y >= 0.5).astype(int)
+
         skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=42)
         fold_metrics: list[dict] = []
         best_val_auc = -1.0
         best_weights = None
         aggregated_history: dict[str, list[float]] = {}
 
-        for fold_idx, (train_idx, val_idx) in enumerate(skf.split(X_glucose, y)):
+        for fold_idx, (train_idx, val_idx) in enumerate(skf.split(X_glucose, y_for_split)):
             logger.info("-- Fold %d/%d --", fold_idx + 1, n_folds)
 
             # Re-build model for each fold to reset weights
@@ -385,46 +394,43 @@ class DiabetesRiskModel:
 
     # ── Inference ────────────────────────────────────────────────────────────
 
-    def predict(
-        self,
-        glucose_readings: list[float],
-        clinical_data: dict,
-    ) -> dict:
+    def _pad_glucose_sequence(self, glucose_arr: np.ndarray) -> np.ndarray:
         """
-        Generate a risk prediction for a single patient.
+        Left-pad a glucose sequence to seq_length using the patient's own
+        mean value.
 
-        Parameters
-        ----------
-        glucose_readings : list[float]
-            Glucose measurements in mg/dL (up to seq_length values).
-        clinical_data : dict
-            Keys: age, bmi, systolic_bp, diastolic_bp, family_diabetes, hypertension.
-
-        Returns
-        -------
-        dict
-            {risk_probability, risk_level, risk_color, confidence}
+        Padding with zeros is a distribution error: 0 mg/dL is below any
+        physiological value, so the scaler maps it to a negative normalized
+        value the model never saw during training.  Patients with few
+        readings (new patients) therefore got distorted, near-zero risk
+        predictions.  Padding with the patient's mean keeps the padded
+        region inside the physiological distribution seen at training time.
         """
-        if self.model is None:
-            raise RuntimeError("Model is not loaded. Call load() or train() first.")
-
-        # ── Prepare glucose input ────────────────────────────────────────
-        glucose_arr = np.array(glucose_readings, dtype=np.float32).reshape(-1, 1)
-
-        # Pad or truncate to seq_length
         if len(glucose_arr) < self.seq_length:
             pad_len = self.seq_length - len(glucose_arr)
+            mean_val = float(np.mean(glucose_arr)) if len(glucose_arr) > 0 else 100.0
             glucose_arr = np.vstack(
-                [np.zeros((pad_len, 1), dtype=np.float32), glucose_arr]
+                [np.full((pad_len, 1), mean_val, dtype=np.float32), glucose_arr]
             )
         else:
             glucose_arr = glucose_arr[-self.seq_length:]
+        return glucose_arr
 
-        # Normalize
+    def _prepare_inputs(
+        self,
+        glucose_readings: list[float],
+        clinical_data: dict,
+    ) -> tuple:
+        """
+        Prepare normalized (glucose_input, clinical_input) arrays for a
+        single patient, shared by predict() and feature-importance methods.
+        """
+        glucose_arr = np.array(glucose_readings, dtype=np.float32).reshape(-1, 1)
+        glucose_arr = self._pad_glucose_sequence(glucose_arr)
+
         glucose_norm = self.scaler_glucose.transform(glucose_arr)
         glucose_input = glucose_norm.reshape(1, self.seq_length, 1)
 
-        # ── Prepare clinical input ───────────────────────────────────────
         clinical_vector = np.array(
             [
                 float(clinical_data.get("age", 50)),
@@ -436,8 +442,38 @@ class DiabetesRiskModel:
             ],
             dtype=np.float32,
         ).reshape(1, -1)
-
         clinical_norm = self.scaler_clinical.transform(clinical_vector)
+
+        return glucose_input, clinical_norm, glucose_arr
+
+    def predict(
+        self,
+        glucose_readings: list[float],
+        clinical_data: dict,
+    ) -> dict:
+        """
+        Generate a risk prediction for a single patient.
+
+        Parameters
+        ----------
+        glucose_readings : list[float]
+            Glucose measurements in mg/dL, in CHRONOLOGICAL order
+            (oldest first), up to seq_length values.
+        clinical_data : dict
+            Keys: age, bmi, systolic_bp, diastolic_bp, family_diabetes, hypertension.
+
+        Returns
+        -------
+        dict
+            {risk_probability, risk_level, risk_color, confidence}
+        """
+        if self.model is None:
+            raise RuntimeError("Model is not loaded. Call load() or train() first.")
+
+        # ── Prepare inputs (glucose padded with patient mean) ───────────
+        glucose_input, clinical_norm, _ = self._prepare_inputs(
+            glucose_readings, clinical_data
+        )
 
         # ── Run inference ────────────────────────────────────────────────
         raw_pred = self.model.predict(
@@ -477,33 +513,14 @@ class DiabetesRiskModel:
         if self.model is None:
             raise RuntimeError("Model is not loaded.")
 
-        # Prepare inputs (same as predict)
-        glucose_arr = np.array(glucose_readings, dtype=np.float32).reshape(-1, 1)
-        if len(glucose_arr) < self.seq_length:
-            pad_len = self.seq_length - len(glucose_arr)
-            glucose_arr = np.vstack(
-                [np.zeros((pad_len, 1), dtype=np.float32), glucose_arr]
-            )
-        else:
-            glucose_arr = glucose_arr[-self.seq_length:]
-
-        glucose_norm = self.scaler_glucose.transform(glucose_arr)
-        clinical_vector = np.array(
-            [
-                float(clinical_data.get("age", 50)),
-                float(clinical_data.get("bmi", 25)),
-                float(clinical_data.get("systolic_bp", 120)),
-                float(clinical_data.get("diastolic_bp", 80)),
-                float(clinical_data.get("family_diabetes", 0)),
-                float(clinical_data.get("hypertension", 0)),
-            ],
-            dtype=np.float32,
-        ).reshape(1, -1)
-        clinical_norm = self.scaler_clinical.transform(clinical_vector)
+        # Prepare inputs (same as predict — padded with the patient's mean)
+        glucose_input, clinical_norm, glucose_arr = self._prepare_inputs(
+            glucose_readings, clinical_data
+        )
 
         # Convert to tensors
-        glucose_tensor = tf.constant(glucose_norm.reshape(1, self.seq_length, 1))
-        clinical_tensor = tf.constant(clinical_norm.reshape(1, -1))
+        glucose_tensor = tf.constant(glucose_input)
+        clinical_tensor = tf.constant(clinical_norm)
 
         # Compute gradients
         with tf.GradientTape() as tape:

@@ -312,15 +312,8 @@ class ShapExplainer:
             # Reconstruct deterministic glucose sequence
             glucose_seq = self._reconstruct_glucose(g_avg, g_std, g_trend, seq_length)
             g_arr = np.array(glucose_seq, dtype=np.float32).reshape(-1, 1)
-
-            # Pad / truncate
-            if len(g_arr) < seq_length:
-                pad_len = seq_length - len(g_arr)
-                g_arr = np.vstack(
-                    [np.zeros((pad_len, 1), dtype=np.float32), g_arr]
-                )
-            else:
-                g_arr = g_arr[-seq_length:]
+            # Reconstructed sequences already have seq_length points — no
+            # zero padding needed (padding with the mean would be a no-op).
 
             # Normalise glucose
             g_norm = self.model_service.scaler_glucose.transform(g_arr)
@@ -394,30 +387,32 @@ class ShapExplainer:
         seq_length = self.model_service.seq_length
 
         # ── Prepare actual inputs ─────────────────────────────────────
-        glucose_arr = np.array(glucose_readings, dtype=np.float32).reshape(-1, 1)
-        if len(glucose_arr) < seq_length:
-            pad_len = seq_length - len(glucose_arr)
-            glucose_arr = np.vstack(
-                [np.zeros((pad_len, 1), dtype=np.float32), glucose_arr]
+        # Use the model service's shared preparation so the padding strategy
+        # (patient-mean padding) matches the one used by predict().
+        if self.model_service is not None:
+            glucose_input_np, clinical_input_np, glucose_arr = (
+                self.model_service._prepare_inputs(glucose_readings, clinical_data)
             )
         else:
-            glucose_arr = glucose_arr[-seq_length:]
+            glucose_arr = np.array(glucose_readings, dtype=np.float32).reshape(-1, 1)
+            glucose_input_np = scaler_g.transform(glucose_arr).reshape(
+                1, seq_length, 1
+            )
+            clinical_vector = np.array(
+                [
+                    float(clinical_data.get("age", 50)),
+                    float(clinical_data.get("bmi", 25)),
+                    float(clinical_data.get("systolic_bp", 120)),
+                    float(clinical_data.get("diastolic_bp", 80)),
+                    float(clinical_data.get("family_diabetes", 0)),
+                    float(clinical_data.get("hypertension", 0)),
+                ],
+                dtype=np.float32,
+            ).reshape(1, -1)
+            clinical_input_np = scaler_c.transform(clinical_vector)
 
-        glucose_norm = scaler_g.transform(glucose_arr)
-        actual_glucose = glucose_norm.reshape(1, seq_length, 1)
-
-        clinical_vector = np.array(
-            [
-                float(clinical_data.get("age", 50)),
-                float(clinical_data.get("bmi", 25)),
-                float(clinical_data.get("systolic_bp", 120)),
-                float(clinical_data.get("diastolic_bp", 80)),
-                float(clinical_data.get("family_diabetes", 0)),
-                float(clinical_data.get("hypertension", 0)),
-            ],
-            dtype=np.float32,
-        ).reshape(1, -1)
-        actual_clinical = scaler_c.transform(clinical_vector)
+        actual_glucose = glucose_input_np.astype(np.float32)
+        actual_clinical = clinical_input_np.astype(np.float32)
 
         # ── Baseline ──────────────────────────────────────────────────
         # Use the mean background as baseline instead of zero for better IG
