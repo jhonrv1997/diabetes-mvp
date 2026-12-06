@@ -12,6 +12,29 @@ export const RANGES = {
 }
 
 /**
+ * Calculate age (in completed years) from date of birth and current date.
+ * @param {string|Date} dateOfBirth - ISO date or Date object
+ * @param {Date} [now=new Date()] - Reference date
+ * @returns {number|null} Age in years, or null if invalid/future date
+ */
+export function calculateAge(dateOfBirth, now = new Date()) {
+  if (!dateOfBirth) return null
+
+  const dob = dateOfBirth instanceof Date ? dateOfBirth : new Date(dateOfBirth)
+  if (Number.isNaN(dob.getTime())) return null
+
+  // Reject future dates and same-day births (age 0 is out of clinical range anyway)
+  if (dob > now) return null
+
+  let age = now.getFullYear() - dob.getFullYear()
+  const monthDiff = now.getMonth() - dob.getMonth()
+  if (monthDiff < 0 || (monthDiff === 0 && now.getDate() < dob.getDate())) {
+    age -= 1
+  }
+  return age >= 0 ? age : null
+}
+
+/**
  * Validate blood pressure values
  * @param {number} systolic
  * @param {number} diastolic
