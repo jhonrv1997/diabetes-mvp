@@ -135,44 +135,62 @@ def generate_clinical_data(
     }
 
 
-def assign_label(clinical: dict, glucose_avg: float) -> int:
+def compute_risk_score(clinical: dict, glucose_avg: float) -> float:
     """
-    Assign a binary label (0/1) based on clinical risk factors and glucose.
+    Compute a CONTINUOUS clinical risk score in [0, 1] from the same
+    evidence a clinician would weigh (glucose level, BMI, age, blood
+    pressure, family history, hypertension).
 
-    This uses a weighted scoring system — not a simple threshold — to create
-    a realistic, non-linear decision boundary.
+    Training the CNN-LSTM on this soft label (instead of a hard 0/1)
+    makes the model learn a graded risk: patients with normal glucose but
+    strong clinical risk factors get a non-zero probability, and the
+    sigmoid no longer saturates at 0%/100% with a cliff around a single
+    glucose threshold.
     """
     score = 0.0
 
-    # Glucose average
+    # Glucose average (fasting-equivalent ranges)
     if glucose_avg >= 200:
         score += 0.30
     elif glucose_avg >= 140:
-        score += 0.20
+        score += 0.20 + 0.10 * (glucose_avg - 140) / 60   # 0.20 → 0.30
     elif glucose_avg >= 110:
-        score += 0.10
+        score += 0.10 + 0.10 * (glucose_avg - 110) / 30   # 0.10 → 0.20
+    elif glucose_avg >= 100:
+        score += 0.04 + 0.06 * (glucose_avg - 100) / 10   # 0.04 → 0.10
+    else:
+        score += 0.04 * glucose_avg / 100                 # → 0.04
 
     # BMI
     if clinical["bmi"] >= 35:
         score += 0.15
     elif clinical["bmi"] >= 30:
-        score += 0.10
+        score += 0.10 + 0.05 * (clinical["bmi"] - 30) / 5
     elif clinical["bmi"] >= 25:
-        score += 0.05
+        score += 0.05 + 0.05 * (clinical["bmi"] - 25) / 5
+    else:
+        score += 0.05 * clinical["bmi"] / 25
 
     # Age
     if clinical["age"] >= 65:
         score += 0.15
     elif clinical["age"] >= 45:
-        score += 0.10
+        score += 0.10 + 0.05 * (clinical["age"] - 45) / 20
     elif clinical["age"] >= 35:
-        score += 0.05
+        score += 0.05 + 0.05 * (clinical["age"] - 35) / 10
+    else:
+        score += 0.05 * clinical["age"] / 35
 
     # Blood pressure
     if clinical["systolic_bp"] >= 140 or clinical["diastolic_bp"] >= 90:
         score += 0.10
     elif clinical["systolic_bp"] >= 130 or clinical["diastolic_bp"] >= 80:
-        score += 0.05
+        score += 0.05 + 0.05 * max(
+            (clinical["systolic_bp"] - 130) / 10,
+            (clinical["diastolic_bp"] - 80) / 10,
+        )
+    else:
+        score += 0.05 * clinical["systolic_bp"] / 130
 
     # Family history
     if clinical["family_diabetes"]:
@@ -182,10 +200,17 @@ def assign_label(clinical: dict, glucose_avg: float) -> int:
     if clinical["hypertension"]:
         score += 0.10
 
-    # Add controlled noise to avoid perfect separation
-    score += np.random.normal(0, 0.05)
+    return float(min(score, 1.0))
 
-    return 1 if score >= 0.5 else 0
+
+def assign_label(clinical: dict, glucose_avg: float) -> int:
+    """
+    Assign a binary label (0/1) based on clinical risk factors and glucose.
+
+    This uses a weighted scoring system — not a simple threshold — to create
+    a realistic, non-linear decision boundary.
+    """
+    return 1 if compute_risk_score(clinical, glucose_avg) >= 0.5 else 0
 
 
 def generate_synthetic_dataset(
@@ -218,9 +243,13 @@ def generate_synthetic_dataset(
         glucose = generate_glucose_sequence(pre_label, seq_length)
         clinical = generate_clinical_data(pre_label)
 
-        # Compute a refined label based on actual data
+        # SOFT LABEL: continuous clinical risk score in [0, 1] computed from
+        # the same factors a clinician weighs. The binary label is kept only
+        # for reporting the class balance.
         glucose_avg = float(np.mean(glucose))
-        final_label = assign_label(clinical, glucose_avg)
+        soft_label = compute_risk_score(clinical, glucose_avg)
+        # Small controlled noise to avoid perfect interpolation
+        soft_label = float(np.clip(soft_label + np.random.normal(0, 0.03), 0.0, 1.0))
 
         X_glucose[i, :, 0] = glucose
         X_clinical[i] = [
@@ -231,12 +260,17 @@ def generate_synthetic_dataset(
             clinical["family_diabetes"],
             clinical["hypertension"],
         ]
-        y[i] = float(final_label)
+        y[i] = soft_label
 
     # Print dataset statistics
-    n_positive = int(np.sum(y))
+    n_positive = int(np.sum(y >= 0.5))
     n_negative = n_patients - n_positive
-    logger.info("Generated %d patients: %d positive, %d negative", n_patients, n_positive, n_negative)
+    logger.info("Generated %d patients: %d at-risk (score>=0.5), %d low-risk", n_patients, n_positive, n_negative)
+    logger.info(
+        "Soft-label distribution: min=%.3f p25=%.3f median=%.3f p75=%.3f max=%.3f",
+        float(np.min(y)), float(np.percentile(y, 25)), float(np.median(y)),
+        float(np.percentile(y, 75)), float(np.max(y)),
+    )
     logger.info(
         "Glucose range: [%.1f, %.1f] mg/dL",
         float(X_glucose.min()),
@@ -322,7 +356,7 @@ def main():
 
     model_service.save(MODEL_SAVE_PATH)
 
-    # ── 6. Quick sanity check — predict on a sample ─────────────────────
+    # ── 6. Sanity check — graded predictions on synthetic samples ──────
     logger.info("")
     logger.info("=" * 60)
     logger.info("Step 6: Sanity-check prediction")
@@ -332,13 +366,45 @@ def main():
     high_risk_glucose = generate_glucose_sequence(1, SEQ_LENGTH)
     high_risk_clinical = generate_clinical_data(1)
     result_high = model_service.predict(high_risk_glucose.tolist(), high_risk_clinical)
-    logger.info("High-risk sample: %s", result_high)
+    score_high = compute_risk_score(high_risk_clinical, float(np.mean(high_risk_glucose)))
+    logger.info(
+        "High-risk sample: model=%.4f clinical_score=%.4f → %s",
+        result_high["risk_probability"], score_high, result_high,
+    )
+
+    # Patient with NORMAL glucose but strong clinical risk factors —
+    # regression test for the "always 0%" bug.
+    normal_glucose = np.clip(
+        np.random.normal(98, 8, SEQ_LENGTH), 70, 130
+    ).astype(np.float32)
+    clinical_risk = {
+        "age": 58, "bmi": 33.5, "systolic_bp": 148, "diastolic_bp": 94,
+        "family_diabetes": 1.0, "hypertension": 1.0,
+    }
+    result_guard = model_service.predict(normal_glucose.tolist(), clinical_risk)
+    score_guard = compute_risk_score(clinical_risk, float(np.mean(normal_glucose)))
+    logger.info(
+        "Clinical-risk/normal-glucose sample: model=%.4f clinical_score=%.4f → %s",
+        result_guard["risk_probability"], score_guard, result_guard,
+    )
 
     # Low-risk patient
     low_risk_glucose = generate_glucose_sequence(0, SEQ_LENGTH)
     low_risk_clinical = generate_clinical_data(0)
     result_low = model_service.predict(low_risk_glucose.tolist(), low_risk_clinical)
-    logger.info("Low-risk sample: %s", result_low)
+    score_low = compute_risk_score(low_risk_clinical, float(np.mean(low_risk_glucose)))
+    logger.info(
+        "Low-risk sample: model=%.4f clinical_score=%.4f → %s",
+        result_low["risk_probability"], score_low, result_low,
+    )
+
+    # Few-readings patient (padding path): high glucose, only 10 readings
+    few_glucose = np.clip(np.random.normal(150, 15, 10), 100, 250).astype(np.float32)
+    result_few = model_service.predict(few_glucose.tolist(), clinical_risk)
+    logger.info(
+        "Few-readings (n=10) high-risk sample: model=%.4f → %s",
+        result_few["risk_probability"], result_few,
+    )
 
     # ── 7. Test model reload ────────────────────────────────────────────
     logger.info("")

@@ -45,7 +45,9 @@ def evaluate(model_service: DiabetesRiskModel, X_g_test: np.ndarray, X_c_test: n
 
     y_prob = model_service.model.predict([X_g_norm, X_c_norm], verbose=0).flatten()
     y_pred = (y_prob >= threshold).astype(int)
-    y_true = y_test.astype(int)
+    # y_test can be soft labels (continuous risk scores): binarize at the
+    # same threshold. (`.astype(int)` alone would truncate 0.7 → 0.)
+    y_true = (y_test >= threshold).astype(int)
 
     # Matriz de confusión: [[VN, FP], [FN, VP]]
     tn, fp, fn, tp = confusion_matrix(y_true, y_pred).ravel()
@@ -106,8 +108,10 @@ def main():
 
     if args.retrain:
         X_g, X_c, y = generate_synthetic_dataset(n_patients=N_PATIENTS, seq_length=SEQ_LENGTH, seed=RANDOM_SEED)
+        # y now contains soft labels (continuous risk scores): stratify on
+        # their binarization at 0.5.
         X_g_train, X_g_test, X_c_train, X_c_test, y_train, y_test = train_test_split(
-            X_g, X_c, y, test_size=0.2, stratify=y, random_state=RANDOM_SEED
+            X_g, X_c, y, test_size=0.2, stratify=(y >= 0.5).astype(int), random_state=RANDOM_SEED
         )
         model_service = DiabetesRiskModel()
         model_service.build_model(seq_length=SEQ_LENGTH, n_features=N_FEATURES)
