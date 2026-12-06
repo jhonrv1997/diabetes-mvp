@@ -146,12 +146,6 @@ async def predict_patient(
     )
     glucose_readings = list(glucose_result.scalars().all())
 
-    if not glucose_readings:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No glucose readings found for this patient in the last 30 days",
-        )
-
     # Fetch latest clinical data
     clinical_result = await db.execute(
         select(ClinicalData)
@@ -170,8 +164,17 @@ async def predict_patient(
             "Consider updating clinical measurements."
         )
 
-    # Prepare common data
-    glucose_list = [float(r.glucose_mg_dl) for r in glucose_readings]
+    # Prepare common data.
+    # The CNN-LSTM was trained on CHRONOLOGICAL sequences (oldest → newest),
+    # so the readings are reversed before being fed to the model. The query
+    # above returns newest-first.
+    glucose_list = [float(r.glucose_mg_dl) for r in reversed(glucose_readings)]
+
+    if not glucose_list:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No glucose readings found for this patient in the last 30 days",
+        )
 
     # ── ML model prediction + SHAP explanation ───────────────────────────
     model = _get_model()
@@ -181,23 +184,70 @@ async def predict_patient(
     confidence = None
     model_version = "heuristic-1.0"
 
-    if model is not None and model.is_loaded and clinical is not None:
-        try:
-            clinical_dict = {
-                "age": clinical.age,
-                "bmi": clinical.bmi or 25.0,
-                "systolic_bp": clinical.systolic_bp,
-                "diastolic_bp": clinical.diastolic_bp,
-                "family_diabetes": int(clinical.family_diabetes),
-                "hypertension": int(clinical.hypertension_history),
-            }
+    # Clinical baseline from the rule-based heuristic. It always runs: it is
+    # cheap and serves as a patient-safety floor for the ML output below.
+    clinical_dict = None
+    if clinical is not None:
+        clinical_dict = {
+            "age": clinical.age,
+            "bmi": clinical.bmi or 25.0,
+            "systolic_bp": clinical.systolic_bp,
+            "diastolic_bp": clinical.diastolic_bp,
+            "family_diabetes": int(clinical.family_diabetes),
+            "hypertension": int(clinical.hypertension_history),
+        }
 
+    heuristic_probability = None
+    try:
+        h_explainer = ShapExplainer(None) if ShapExplainer is not None else None
+        if h_explainer is not None:
+            h_explanation = h_explainer.explain_prediction(
+                glucose_list,
+                clinical_dict or {},
+                method="heuristic",
+            )
+            heuristic_probability = h_explanation.get("prediction")
+    except Exception as heur_exc:
+        logger.warning("Heuristic baseline failed: %s", heur_exc)
+
+    if model is not None and model.is_loaded and clinical_dict is not None:
+        try:
             # Run ML prediction
             pred_result = model.predict(glucose_list, clinical_dict)
             risk_probability = pred_result["risk_probability"]
-            risk_level = pred_result["risk_level"]
             confidence = pred_result["confidence"]
             model_version = model.model_version
+
+            # ── Patient-safety floor (clinical guardrail) ────────────────
+            # The CNN-LSTM was trained on labels derived mainly from glucose
+            # levels, so it can return ~0% for a patient whose glucose is
+            # normal but whose clinical variables (age, BMI, blood pressure,
+            # family history, hypertension) do indicate risk. The heuristic
+            # score is a rule-based clinical evaluation of the SAME recorded
+            # data; when it is meaningfully higher than the model output, the
+            # higher (safer) value is used so real risk is never reported
+            # as 0%.
+            if heuristic_probability is not None:
+                if heuristic_probability > risk_probability + 0.05:
+                    logger.info(
+                        "Clinical guardrail applied: model=%.4f heuristic=%.4f "
+                        "→ using heuristic (clinical factors indicate risk)",
+                        risk_probability, heuristic_probability,
+                    )
+                    risk_probability = heuristic_probability
+                    model_version = f"{model_version}+guardrail"
+                # Keep the ML explanation for the SHAP narrative, but make
+                # the explained prediction consistent with the final value.
+                if full_explanation is None and ShapExplainer is not None:
+                    pass  # explanation generated below from the final value
+
+            # Classify risk level from the FINAL probability
+            if risk_probability >= settings.RISK_THRESHOLD_HIGH:
+                risk_level = "high"
+            elif risk_probability >= settings.RISK_THRESHOLD_LOW:
+                risk_level = "medium"
+            else:
+                risk_level = "low"
 
             # Run SHAP explainer (full explanation)
             explainer = _get_explainer(model)
@@ -209,6 +259,10 @@ async def predict_patient(
                         n_samples=min(shap_samples, 300),
                         method=shap_method,
                     )
+                    # Align the explanation's prediction with the final
+                    # (possibly guardrailed) risk value.
+                    if full_explanation is not None and risk_probability is not None:
+                        full_explanation["prediction"] = round(risk_probability, 4)
                 except Exception as shap_exc:
                     logger.warning("SHAP explanation failed: %s", shap_exc)
 
@@ -219,25 +273,18 @@ async def predict_patient(
     if risk_probability is None:
         # Use ShapExplainer's heuristic for both prediction and explanation
         # to ensure consistency between risk_probability and explanation
-        clinical_dict = None
-        if clinical is not None:
-            clinical_dict = {
-                "age": clinical.age,
-                "bmi": clinical.bmi or 25.0,
-                "systolic_bp": clinical.systolic_bp,
-                "diastolic_bp": clinical.diastolic_bp,
-                "family_diabetes": int(clinical.family_diabetes),
-                "hypertension": int(clinical.hypertension_history),
-            }
-
         try:
-            h_explainer = ShapExplainer(None)
-            full_explanation = h_explainer.explain_prediction(
-                glucose_list,
-                clinical_dict or {},
-                method="heuristic",
-            )
-            risk_probability = full_explanation["prediction"]
+            if heuristic_probability is not None:
+                full_explanation = h_explanation
+                risk_probability = heuristic_probability
+            else:
+                h_explainer = ShapExplainer(None)
+                full_explanation = h_explainer.explain_prediction(
+                    glucose_list,
+                    clinical_dict or {},
+                    method="heuristic",
+                )
+                risk_probability = full_explanation["prediction"]
             # Classify risk from heuristic probability
             if risk_probability >= settings.RISK_THRESHOLD_HIGH:
                 risk_level = "high"
