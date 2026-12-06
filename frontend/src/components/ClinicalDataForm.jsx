@@ -5,6 +5,7 @@ import {
   validateBloodPressure,
   validateWeight,
   calculateBMI,
+  calculateAge,
   RANGES,
 } from '../utils/validation'
 import {
@@ -46,6 +47,9 @@ export default function ClinicalDataForm() {
   })
 
   const [lastWeight, setLastWeight] = useState(null)
+  // Datos del paciente seleccionado: fecha de nacimiento y antecedentes
+  // registrados en /patients/new, usados para autocompletar el formulario.
+  const [selectedPatient, setSelectedPatient] = useState(null)
 
   useEffect(() => {
     fetchPatients()
@@ -54,8 +58,20 @@ export default function ClinicalDataForm() {
   useEffect(() => {
     if (form.patient_id) {
       fetchLastWeight(form.patient_id)
+      fetchPatientInfo(form.patient_id)
+    } else {
+      setSelectedPatient(null)
     }
   }, [form.patient_id])
+
+  const fetchPatientInfo = async (pid) => {
+    try {
+      const response = await api.get(`/patients/${pid}`)
+      setSelectedPatient(response.data || null)
+    } catch {
+      setSelectedPatient(null)
+    }
+  }
 
   const fetchPatients = async () => {
     setFetchingPatients(true)
@@ -72,13 +88,36 @@ export default function ClinicalDataForm() {
   const fetchLastWeight = async (pid) => {
     try {
       const response = await api.get(`/clinical-data/${pid}`)
-      if (response.data?.weight) {
-        setLastWeight(response.data.weight)
+      if (response.data?.weight_kg) {
+        setLastWeight(response.data.weight_kg)
       }
     } catch {
       setLastWeight(null)
     }
   }
+
+  // ── Edad automática ──────────────────────────────────────────────────────
+  // La edad se deriva de la fecha de nacimiento del paciente y la fecha
+  // actual; no se ingresa a mano (el campo age queda de solo lectura).
+  const computedAge = calculateAge(selectedPatient?.date_of_birth)
+
+  useEffect(() => {
+    setForm((prev) => ({
+      ...prev,
+      age: computedAge ?? '',
+    }))
+  }, [computedAge])
+
+  // Antecedentes precargados desde el registro del paciente
+  useEffect(() => {
+    if (selectedPatient) {
+      setForm((prev) => ({
+        ...prev,
+        family_diabetes_history: Boolean(selectedPatient.family_diabetes_history),
+        hypertension_history: Boolean(selectedPatient.hypertension_history),
+      }))
+    }
+  }, [selectedPatient])
 
   const runValidation = (updatedForm) => {
     const bpResult = validateBloodPressure(
@@ -135,23 +174,65 @@ export default function ClinicalDataForm() {
       return
     }
 
+    // La edad ya no se ingresa a mano: se valida que se haya podido calcular
+    // desde la fecha de nacimiento registrada del paciente.
+    if (computedAge === null || computedAge === undefined) {
+      setError(
+        'No se pudo calcular la edad del paciente a partir de su fecha de nacimiento registrada'
+      )
+      return
+    }
+    if (computedAge < RANGES.age.min || computedAge > RANGES.age.max) {
+      setError(
+        `La edad calculada (${computedAge} años) está fuera del rango permitido (${RANGES.age.min}-${RANGES.age.max})`
+      )
+      return
+    }
+
     setLoading(true)
     try {
       const payload = {
         patient_id: form.patient_id,
         systolic_bp: Number(form.systolic_bp) || null,
         diastolic_bp: Number(form.diastolic_bp) || null,
-        weight: Number(form.weight) || null,
-        height: form.height ? Number(form.height) : null,
-        age: Number(form.age) || null,
-        family_diabetes_history: form.family_diabetes_history,
+        weight_kg: Number(form.weight) || null,
+        height_cm: form.height ? Number(form.height) : null,
+        age: computedAge,
+        family_diabetes: form.family_diabetes_history,
         hypertension_history: form.hypertension_history,
-        glucose_level: form.glucose_level ? Number(form.glucose_level) : null,
         notes: form.notes || null,
       }
 
+      // La glucosa manual se registra por el flujo IoT (POST /api/glucose),
+      // separado del triaje clínico (el backend no la acepta en el triaje).
+
       await api.post('/clinical-data', payload)
-      setSuccess('Datos clínicos registrados exitosamente')
+      // La glucosa del triaje se guarda como lectura manual vía el flujo de
+      // lecturas IoT (POST /api/glucose), separado del triaje clínico.
+      let glucoseSaved = false
+      if (form.glucose_level) {
+        try {
+          await api.post('/glucose', {
+            patient_id: form.patient_id,
+            glucose_mg_dl: Number(form.glucose_level),
+            measurement_timestamp: new Date().toISOString(),
+            source_device: 'Registro manual (triaje)',
+            context: 'Toma manual en triaje clínico',
+          })
+          glucoseSaved = true
+        } catch (err) {
+          setError(
+            err.response?.data?.detail ||
+              'El triaje se guardó, pero falló el registro de la glucosa manual'
+          )
+        }
+      }
+
+      setSuccess(
+        glucoseSaved
+          ? 'Datos clínicos y lectura de glucosa registrados exitosamente'
+          : 'Datos clínicos registrados exitosamente'
+      )
       setTimeout(() => navigate(`/patients/${form.patient_id}`), 1500)
     } catch (err) {
       setError(
@@ -344,20 +425,34 @@ export default function ClinicalDataForm() {
 
             <div>
               <label htmlFor="age" className="form-label">
-                Edad (años)
+                Edad (años){' '}
+                <span className="text-gray-400 font-normal">- calculada automáticamente</span>
               </label>
               <input
                 id="age"
                 name="age"
                 type="number"
                 value={form.age}
-                onChange={handleChange}
-                className="form-input"
-                placeholder={`${RANGES.age.min}-${RANGES.age.max}`}
+                readOnly
+                className="form-input bg-gray-50 cursor-not-allowed"
+                placeholder={
+                  form.patient_id ? 'Calculando desde fecha de nacimiento...' : 'Seleccione un paciente'
+                }
                 min={RANGES.age.min}
                 max={RANGES.age.max}
                 disabled={loading}
               />
+              {selectedPatient?.date_of_birth && (
+                <p className="text-xs text-gray-400">
+                  Nacimiento: {new Date(selectedPatient.date_of_birth).toLocaleDateString('es-PE')}
+                </p>
+              )}
+              {form.patient_id && computedAge === null && (
+                <p className="form-warning mt-1">
+                  <AlertTriangle className="w-3 h-3" />
+                  No se pudo calcular la edad: fecha de nacimiento inválida
+                </p>
+              )}
             </div>
           </div>
 
@@ -415,35 +510,44 @@ export default function ClinicalDataForm() {
           <h3 className="text-sm font-semibold text-gray-700 mb-3 pb-2 border-b border-gray-100">
             Antecedentes
           </h3>
+          <p className="text-xs text-gray-500 mb-3">
+            Se completan automáticamente según lo registrado en el expediente del paciente
+            (/patients/new). Son de solo lectura en este formulario.
+          </p>
           <div className="space-y-3">
-            <label className="flex items-center gap-3 cursor-pointer">
+            <label className={`flex items-center gap-3 ${form.patient_id ? 'cursor-default' : 'cursor-pointer'}`}>
               <input
                 type="checkbox"
                 name="family_diabetes_history"
                 checked={form.family_diabetes_history}
-                onChange={handleChange}
+                onChange={form.patient_id ? undefined : handleChange}
+                disabled={form.patient_id ? true : loading}
                 className="w-4 h-4 rounded border-gray-300 text-primary-500 focus:ring-primary-500"
-                disabled={loading}
               />
               <span className="text-sm text-gray-700">
                 Antecedentes Familiares de DM2
               </span>
             </label>
 
-            <label className="flex items-center gap-3 cursor-pointer">
+            <label className={`flex items-center gap-3 ${form.patient_id ? 'cursor-default' : 'cursor-pointer'}`}>
               <input
                 type="checkbox"
                 name="hypertension_history"
                 checked={form.hypertension_history}
-                onChange={handleChange}
+                onChange={form.patient_id ? undefined : handleChange}
+                disabled={form.patient_id ? true : loading}
                 className="w-4 h-4 rounded border-gray-300 text-primary-500 focus:ring-primary-500"
-                disabled={loading}
               />
               <span className="text-sm text-gray-700">
                 Historial de Hipertensión
               </span>
             </label>
           </div>
+          {!form.patient_id && (
+            <p className="text-xs text-gray-400 mt-3">
+              Seleccione un paciente para precargar sus antecedentes
+            </p>
+          )}
         </div>
 
         {/* Notes */}

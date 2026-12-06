@@ -3,6 +3,27 @@ import { useNavigate, useParams } from 'react-router-dom'
 import api from '../api/axios'
 import { Save, X, AlertCircle, UserPlus } from 'lucide-react'
 
+// Celulares peruanos: exactamente 9 dígitos y el primero debe ser 9.
+// Se acepta que el usuario escriba espacios o guiones, pero solo cuentan
+// los dígitos (p. ej. "987 654 321" == 9 dígitos válidos).
+const PHONE_DIGITS_LENGTH = 9
+const PHONE_REGEX = /^9\d{8}$/
+
+const extractDigits = (value) => (value || '').replace(/\D/g, '')
+
+export function validatePhoneDigits(digits, fieldLabel) {
+  if (!digits) {
+    return null // vacío es válido: el campo es opcional
+  }
+  if (digits.length !== PHONE_DIGITS_LENGTH) {
+    return `${fieldLabel} debe tener exactamente ${PHONE_DIGITS_LENGTH} dígitos`
+  }
+  if (!PHONE_REGEX.test(digits)) {
+    return `${fieldLabel} debe iniciar con 9 (celular peruano)`
+  }
+  return null
+}
+
 export default function PatientForm() {
   const navigate = useNavigate()
   const { id } = useParams()
@@ -74,6 +95,25 @@ export default function PatientForm() {
       newErrors.gender = 'El género es obligatorio'
     }
 
+    const phoneError = validatePhoneDigits(
+      extractDigits(form.phone),
+      'El teléfono'
+    )
+    if (phoneError) {
+      newErrors.phone = phoneError
+    }
+
+    // El contacto de emergencia es libre (nombre + teléfono), así que solo
+    // se validan sus dígitos cuando el campo trae un número. Se extraen los
+    // dígitos tras el último espacio (nombre y teléfono, p. ej. "Juan García 987654321").
+    const emergencyDigits = extractDigits(
+      (form.emergency_contact || '').trim().split(/\s+/).pop() || ''
+    )
+    const emergencyError = validatePhoneDigits(emergencyDigits, 'El contacto de emergencia')
+    if (emergencyError) {
+      newErrors.emergency_contact = emergencyError
+    }
+
     setErrors(newErrors)
     return Object.keys(newErrors).length === 0
   }
@@ -89,6 +129,18 @@ export default function PatientForm() {
       setErrors((prev) => {
         const updated = { ...prev }
         delete updated[name]
+        return updated
+      })
+    }
+  }
+
+  const handlePhoneChange = (e) => {
+    const digitsOnly = extractDigits(e.target.value).slice(0, PHONE_DIGITS_LENGTH)
+    setForm((prev) => ({ ...prev, phone: digitsOnly }))
+    if (errors.phone) {
+      setErrors((prev) => {
+        const updated = { ...prev }
+        delete updated.phone
         return updated
       })
     }
@@ -256,12 +308,21 @@ export default function PatientForm() {
                 id="phone"
                 name="phone"
                 type="tel"
+                inputMode="numeric"
+                pattern="\d*"
+                maxLength={PHONE_DIGITS_LENGTH}
                 value={form.phone}
-                onChange={handleChange}
-                className="form-input"
-                placeholder="Ej: +52 555 123 4567"
+                onChange={handlePhoneChange}
+                className={`form-input ${errors.phone ? 'form-input-error' : ''}`}
+                placeholder="Ej: 987654321 (9 dígitos)"
                 disabled={loading}
               />
+              {errors.phone && (
+                <p className="form-error">{errors.phone}</p>
+              )}
+              <p className="text-xs text-gray-400">
+                Celular peruano: 9 dígitos, inicia con 9
+              </p>
             </div>
 
             <div>
@@ -274,10 +335,16 @@ export default function PatientForm() {
                 type="text"
                 value={form.emergency_contact}
                 onChange={handleChange}
-                className="form-input"
-                placeholder="Nombre y teléfono"
+                className={`form-input ${errors.emergency_contact ? 'form-input-error' : ''}`}
+                placeholder="Nombre y celular, p. ej: Ana Torres 987654321"
                 disabled={loading}
               />
+              {errors.emergency_contact && (
+                <p className="form-error">{errors.emergency_contact}</p>
+              )}
+              <p className="text-xs text-gray-400">
+                Incluya el celular de 9 dígitos al final
+              </p>
             </div>
           </div>
         </div>
