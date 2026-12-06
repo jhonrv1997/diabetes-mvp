@@ -1,0 +1,9 @@
+{
+  "model_version": "1.0",
+  "seq_length": 90,
+  "n_features": 6,
+  "risk_thresholds": {
+    "low": 0.4,
+    "high": 0.7
+  }
+}
